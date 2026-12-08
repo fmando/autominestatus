@@ -97,6 +97,13 @@ def normalize_ican(value):
     return re.sub(r"\s+", "", (value or "")).lower()
 
 
+def canonical_ican(value):
+    """Gespeicherte Form: ohne Leerzeichen, in Großbuchstaben wie die bisherige
+    wallet.cfg. Die Adresse steckt im Pool-Login der Miner; eine andere
+    Schreibweise könnte der Pool als anderes Konto werten."""
+    return normalize_ican(value).upper()
+
+
 def is_valid_ican(value):
     addr = normalize_ican(value)
     prefixes = tuple(p.strip() for p in _env("WALLET_PREFIXES", "cb,ce").split(",") if p.strip())
@@ -184,9 +191,9 @@ def effective_wallet():
 def set_wallet(address, actor, hours=None):
     """hours=None → dauerhaft (ersetzt Standardadresse), sonst temporär.
     Gibt (ok, meldung) zurück."""
-    address = normalize_ican(address)
     if not is_valid_ican(address):
         return False, "Ungültige Adresse (Format oder Prüfsumme stimmt nicht)."
+    address = canonical_ican(address)
     now = int(time.time())
     if hours is None:
         save_default_wallet(address)
@@ -219,8 +226,17 @@ def recent_log(limit=15):
         return [dict(r) for r in db.execute("SELECT * FROM wallet_log ORDER BY id DESC LIMIT ?", (limit,))]
 
 
+try:  # Anzeige in deutscher Zeit, auch wenn der Container auf UTC läuft
+    from zoneinfo import ZoneInfo
+    _DISPLAY_TZ = ZoneInfo(os.environ.get("DISPLAY_TZ", "Europe/Berlin"))
+except Exception:
+    _DISPLAY_TZ = None
+
+
 def fmt_ts(ts):
-    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+    if _DISPLAY_TZ is None:
+        return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+    return datetime.fromtimestamp(ts, _DISPLAY_TZ).strftime("%d.%m.%Y %H:%M %Z")
 
 
 def short(addr):

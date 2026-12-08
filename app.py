@@ -710,7 +710,7 @@ def set_wallet():
     ok, msg = corepass_admin.set_wallet(wallet, "token-api")
     if not ok:
         return jsonify({"error": msg}), 400
-    wallet = corepass_admin.normalize_ican(wallet)
+    wallet = corepass_admin.canonical_ican(wallet)
     return jsonify({"ok": True, "wallet": wallet[:6] + "..." + wallet[-6:]}), 200
 
 

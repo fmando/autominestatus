@@ -8,8 +8,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-GOOD = "cb21cf37d49eeeb5d7bedec5a8eb0bd4d995e44f34a0"
-GOOD2 = "cb87c4afbe96125137fb90bbc5e8457572f743064192"
+# Großgeschrieben wie die echte wallet.cfg auf dem Server
+GOOD = "CB21CF37D49EEEB5D7BEDEC5A8EB0BD4D995E44F34A0"
+GOOD2 = "CB87C4AFBE96125137FB90BBC5E8457572F743064192"
 TESTNET = "ab148af5f9cdad10beddb05fbec4a3bef02577130e56"
 ADMIN = "cb793dc5fd" + "0" * 34  # nur als Whitelist-Eintrag, wird nicht als Wallet geprüft
 
@@ -94,6 +95,21 @@ def test_invalid_input_is_rejected(make_app):
         c.post("/admin/wallet?token=miner-token", data=data)
         assert c.get("/wallet?token=miner-token").data.decode() == GOOD
     assert c.post("/wallet?token=miner-token", data={"wallet": "xyz"}).status_code == 400
+
+
+def test_stored_address_is_uppercase_without_spaces(make_app):
+    app_mod, c, tmp = make_app()
+    spaced = " ".join(GOOD2.lower()[i:i + 4] for i in range(0, 44, 4))   # wie in CorePass angezeigt
+    c.post("/admin/wallet?token=miner-token", data={"wallet": spaced, "mode": "temporary", "hours": "1"})
+    assert c.get("/wallet?token=miner-token").data.decode() == GOOD2
+    c.post("/admin/wallet?token=miner-token", data={"wallet": GOOD2.lower(), "mode": "permanent"})
+    assert (tmp / "wallet.cfg").read_text() == GOOD2
+
+
+def test_expiry_shown_in_german_time(make_app):
+    make_app()
+    import corepass_admin as ca
+    assert ca.fmt_ts(1796767200) == "08.12.2026 23:00 CET"          # 22:00 UTC
 
 
 def test_legacy_api_still_works_without_corepass(make_app):

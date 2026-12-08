@@ -10,11 +10,16 @@ import os
 from datetime import datetime
 from flask import Flask, request, jsonify, render_template_string
 
+import corepass_admin
+
 app = Flask(__name__)
-APP_VERSION = "2.2.0"
-DB          = "/opt/miner-status/status.db"
-TOKEN_FILE  = "/opt/miner-status/token.cfg"
-WALLET_FILE = "/opt/miner-status/wallet.cfg"
+APP_VERSION = "2.3.0"
+BASE_DIR    = os.environ.get("MINER_STATUS_DIR", "/opt/miner-status")
+DB          = os.path.join(BASE_DIR, "status.db")
+TOKEN_FILE  = os.path.join(BASE_DIR, "token.cfg")     # Miner-Token (GET /wallet)
+WALLET_FILE = os.path.join(BASE_DIR, "wallet.cfg")    # Standard-Wallet
+ADMIN_FILE  = os.path.join(BASE_DIR, "admin.cfg")     # erlaubte CoreIDs
+SECRET_FILE = os.path.join(BASE_DIR, "secret.cfg")    # Session-Schlüssel (wird erzeugt)
 DEAD_AFTER  = 20 * 60  # Sekunden – Instanz gilt als tot
 
 
@@ -262,7 +267,7 @@ DASHBOARD = """
   <h1>⛏ XCB Miner Status</h1>
   <p class="subtitle">Aktualisiert automatisch alle 30 Sekunden &nbsp;·&nbsp; Zuletzt: {{ now }}
     &nbsp;·&nbsp; <span style="color:#4a9eff;font-size:0.8rem;">Dashboard v{{ app_version }}</span>
-    &nbsp;·&nbsp; <a href="/admin?token=" style="color:#556;font-size:0.8rem;">⚙ Wallet</a>
+    &nbsp;·&nbsp; <a href="/admin" style="color:#556;font-size:0.8rem;">⚙ Wallet</a>
   </p>
 
   <div class="stats">
@@ -688,98 +693,35 @@ def host_history(hostname):
 
 @app.route("/wallet", methods=["GET"])
 def get_wallet():
+    """Abruf durch die Miner (Miner-Token). Liefert die aktuell gültige Adresse:
+    temporärer Override, solange er läuft, sonst die Standardadresse."""
     if not check_token(request):
         return "Unauthorized", 401
-    return load_wallet(), 200
+    return corepass_admin.effective_wallet(), 200
 
 
 @app.route("/wallet", methods=["POST"])
 def set_wallet():
-    if not check_token(request):
+    """Alte API (Token). Nur aktiv, solange der Token-Admin erlaubt ist
+    (CorePass nicht eingerichtet oder LEGACY_TOKEN_ADMIN=1). Setzt dauerhaft."""
+    if not (corepass_admin.legacy_token_allowed() and check_token(request)):
         return "Unauthorized", 401
     wallet = (request.form.get("wallet") or "").strip()
-    if not wallet:
-        return jsonify({"error": "Wallet darf nicht leer sein"}), 400
-    save_wallet(wallet)
+    ok, msg = corepass_admin.set_wallet(wallet, "token-api")
+    if not ok:
+        return jsonify({"error": msg}), 400
+    wallet = corepass_admin.normalize_ican(wallet)
     return jsonify({"ok": True, "wallet": wallet[:6] + "..." + wallet[-6:]}), 200
-
-
-ADMIN_PAGE = """
-<!DOCTYPE html>
-<html lang="de">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Admin – Wallet</title>
-  <style>{{ css | safe }}</style>
-</head>
-<body>
-  <a class="back" href="/">← Zurück zur Übersicht</a>
-  <h1>⚙ Wallet verwalten</h1>
-  <p class="subtitle">Änderungen werden beim nächsten Miner-Neustart auf allen Servern aktiv.</p>
-
-  {% if message %}
-  <div style="background:#1a3a2a;color:#4caf82;padding:0.8rem 1.2rem;border-radius:8px;margin-bottom:1.5rem;">
-    {{ message }}
-  </div>
-  {% endif %}
-
-  <div style="background:#1e2030;border-radius:10px;padding:1.5rem;max-width:600px;">
-    <div style="margin-bottom:1.2rem;">
-      <div style="font-size:0.78rem;color:#666;text-transform:uppercase;letter-spacing:.05em;margin-bottom:0.4rem;">
-        Aktuelle Wallet
-      </div>
-      <div style="font-family:monospace;font-size:0.9rem;color:#4a9eff;word-break:break-all;">
-        {{ wallet or '(nicht gesetzt)' }}
-      </div>
-    </div>
-
-    <form method="POST" action="/admin?token={{ token }}">
-      <div style="margin-bottom:1rem;">
-        <label style="font-size:0.85rem;color:#888;display:block;margin-bottom:0.4rem;">
-          Neue Wallet-Adresse
-        </label>
-        <input type="text" name="wallet" value="{{ wallet }}"
-          style="width:100%;background:#0f1117;border:1px solid #2a2d3e;border-radius:6px;
-                 padding:0.6rem 0.8rem;color:#e0e0e0;font-family:monospace;font-size:0.9rem;">
-      </div>
-      <button type="submit"
-        style="background:#4a9eff;color:#fff;border:none;border-radius:6px;
-               padding:0.6rem 1.5rem;cursor:pointer;font-size:0.9rem;font-weight:600;">
-        Speichern
-      </button>
-    </form>
-  </div>
-</body>
-</html>
-"""
-
-
-@app.route("/admin", methods=["GET", "POST"])
-def admin():
-    if not check_token(request):
-        return "Unauthorized", 401
-
-    message = None
-    if request.method == "POST":
-        wallet = (request.form.get("wallet") or "").strip()
-        if wallet:
-            save_wallet(wallet)
-            message = f"Wallet gespeichert: {wallet[:6]}...{wallet[-6:]}"
-
-    token = request.args.get("token") or request.form.get("token") or ""
-    return render_template_string(
-        ADMIN_PAGE,
-        css=SHARED_CSS,
-        wallet=load_wallet(),
-        token=token,
-        message=message,
-    )
 
 
 @app.route("/ping")
 def ping():
     return "pong", 200
+
+
+corepass_admin.init_app(
+    app, db_path=DB, wallet_file=WALLET_FILE, admin_file=ADMIN_FILE,
+    secret_file=SECRET_FILE, css=SHARED_CSS, check_token=check_token)
 
 
 if __name__ == "__main__":

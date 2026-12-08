@@ -16,13 +16,13 @@ chown miner-status:miner-status /opt/miner-status
 ## 2. Flask-App installieren
 
 ```bash
-# app.py in den Container kopieren (von deinem Rechner aus):
-scp app.py root@10.10.10.125:/opt/miner-status/
+# app.py UND corepass_admin.py in den Container kopieren (von deinem Rechner aus):
+scp app.py corepass_admin.py requirements.txt root@10.10.10.125:/opt/miner-status/
 
 # Im Container: virtualenv + Flask
 cd /opt/miner-status
 python3 -m venv venv
-venv/bin/pip install flask
+venv/bin/pip install -r requirements.txt
 
 # Kurz testen (Ctrl+C zum Beenden)
 venv/bin/python app.py
@@ -61,6 +61,30 @@ Caddy holt automatisch ein Let's-Encrypt-Zertifikat für status.m8u.de –
 dafür muss Port 80/443 öffentlich erreichbar sein und der DNS-Eintrag
 status.m8u.de auf die Hetzner-IP zeigen.
 
+## 4b. Wallet-Verwaltung mit CorePass-Login (ab v2.3.0)
+
+Die Miner holen die Adresse unverändert per `GET /wallet?token=…` (Miner-Token).
+Ändern lässt sich die Adresse jetzt unter `https://status.m8u.de/admin` nach
+CorePass-Login: dauerhaft oder temporär mit Ablaufzeit (danach gilt wieder die
+Standardadresse aus `wallet.cfg`). Jede Änderung wird protokolliert.
+
+1. Im CorePass Developer Dashboard (docs.corepass.net, Connector) die Domain
+   `status.m8u.de` anlegen und einen OAuth-Client erstellen:
+   `redirectUris` = `https://status.m8u.de/auth/corepass/callback`,
+   `audiences` = `https://status.m8u.de`. Client-ID und Secret notieren
+   (das Secret wird nur einmal angezeigt).
+2. `corepass.env.example` nach `/opt/miner-status/corepass.env` kopieren,
+   ausfüllen, `chmod 600`, Besitzer `miner-status`.
+3. Erlaubte CoreIDs in `/opt/miner-status/admin.cfg` eintragen (siehe `admin.cfg.example`).
+4. `venv/bin/pip install -r requirements.txt`, Service-Datei neu kopieren,
+   `systemctl daemon-reload && systemctl restart miner-status`.
+
+Solange `COREPASS_CLIENT_ID` nicht gesetzt ist, bleibt der alte Token-Zugang
+(`/admin?token=…`) aktiv. Sobald CorePass eingerichtet ist, wird er abgeschaltet
+(Notfall-Rückfall: `LEGACY_TOKEN_ADMIN=1`). Der Miner-Abruf bleibt immer erhalten.
+
+Tests: `venv/bin/pip install pytest && venv/bin/pytest tests`
+
 ## 5. automine.sh auf den Mining-Servern aktualisieren
 
 Die neue automine.sh ersetzen und sicherstellen dass `curl` installiert ist:
@@ -93,5 +117,8 @@ journalctl -u miner-status -f
 | Datei                  | Ziel                                    |
 |------------------------|-----------------------------------------|
 | app.py                 | /opt/miner-status/app.py                |
+| corepass_admin.py      | /opt/miner-status/corepass_admin.py     |
+| corepass.env           | /opt/miner-status/corepass.env (600)    |
+| admin.cfg              | /opt/miner-status/admin.cfg             |
 | miner-status.service   | /etc/systemd/system/miner-status.service|
 | automine.sh            | auf jedem Mining-Server                 |

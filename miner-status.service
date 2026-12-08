@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=miner-status
 WorkingDirectory=/opt/miner-status
+EnvironmentFile=-/opt/miner-status/corepass.env
 ExecStart=/opt/miner-status/venv/bin/python app.py
 Restart=always
 RestartSec=5

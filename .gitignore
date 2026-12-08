@@ -6,3 +6,7 @@ status.db
 venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+corepass.env
+admin.cfg
+secret.cfg

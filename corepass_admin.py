@@ -10,13 +10,17 @@ Abschnitt „Login Request“). Die Seite zeigt einen QR-Code bzw. Deeplink
 und die CorePass-App schickt danach {signature, session, coreID} per POST an
 /auth/corepass/callback. Eine Registrierung bei CorePass ist dafür nicht nötig.
 
+Format der Antwort (an echten Logins bestimmt, CorePass 1.72.82 iOS, 08.12.2026):
+  signature = "0x" + 171 Byte: Ed448-Signatur (114) || öffentlicher Schlüssel (57)
+  signiert wird SHA3-256(bytes.fromhex(session)), Ed448 nach RFC 8032
+  coreID    = Core-Adresse dieses Schlüssels (letzte 20 Byte von SHA3-256)
+
 COREPASS_LOGIN_MODE
   off      kein CorePass-Login (Standard)
-  capture  Stufe 1: Antworten der App werden aufgezeichnet (Tabelle
-           login_capture) und gewähren nie Zugang. Damit wird an einem echten
-           Login bestimmt, was CorePass signiert und in welchem Format.
-Die Freischaltung (Signaturprüfung gegen die CoreID) kommt als eigener Modus,
-sobald das Format feststeht. Bis dahin bleibt der Token-Zugang aktiv.
+  capture  Antworten der App nur aufzeichnen (Tabelle login_capture), nie Zugang
+  verify   Signatur und CoreID prüfen; Zugang für CoreIDs der Whitelist.
+           Der Token-Zugang ist dann aus (außer LEGACY_TOKEN_ADMIN=1).
+Antworten werden in jedem Modus aufgezeichnet (die letzten 50).
 
 Weiter:
 - Zugang nur für CoreIDs aus der Whitelist (admin.cfg oder COREPASS_ADMINS).
@@ -29,6 +33,7 @@ LEGACY_TOKEN_ADMIN, WALLET_PREFIXES, DISPLAY_TZ (siehe SETUP.md).
 """
 
 import contextlib
+import hashlib
 import hmac
 import json
 import os
@@ -53,7 +58,7 @@ MAX_OVERRIDE_HOURS = 24 * 90    # längste temporäre Adresse: 90 Tage
 DURATION_PRESETS = [(1, "1 Stunde"), (6, "6 Stunden"), (12, "12 Stunden"),
                     (24, "1 Tag"), (72, "3 Tage"), (168, "7 Tage"),
                     (720, "30 Tage")]
-LOGIN_MODES = ("off", "capture")
+LOGIN_MODES = ("off", "capture", "verify")
 
 
 # ---------------------------------------------------------------------------
@@ -74,8 +79,8 @@ def corepass_enabled():
 
 
 def login_grants_access():
-    """Ob ein CorePass-Login Zugang gewährt. In Stufe 1 (capture) nie."""
-    return False
+    """Ob ein CorePass-Login Zugang gewährt: nur im Modus verify."""
+    return login_mode() == "verify"
 
 
 def legacy_token_allowed():
@@ -133,6 +138,44 @@ def is_valid_ican(value):
         return False
     digits = "".join(str(int(c, 36)) for c in addr[4:] + addr[:4])
     return int(digits) % 97 == 1
+
+
+def address_from_pubkey(pubkey, prefix="cb"):
+    """Core-Adresse eines Ed448-Schlüssels (57 Byte): letzte 20 Byte von
+    SHA3-256(Schlüssel), davor Netzpräfix und ICAN-Prüfziffern."""
+    bban = hashlib.sha3_256(pubkey).digest()[-20:].hex()
+    digits = "".join(str(int(c, 36)) for c in bban + prefix + "00")
+    return f"{prefix}{98 - int(digits) % 97:02d}{bban}"
+
+
+_SIG_RE = re.compile(r"[0-9a-f]{342}")          # 171 Byte
+_SESSION_RE = re.compile(r"[0-9a-f]{32}")       # unsere Challenge-IDs (token_hex(16))
+
+
+def verify_login_signature(session_value, core_id, signature):
+    """Prüft eine Antwort der CorePass-App (Format siehe Modulkopf):
+    Schlüssel gehört zur CoreID und hat SHA3-256(bytes.fromhex(session))
+    signiert. Gibt (ok, grund) zurück."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed448 import Ed448PublicKey
+    core_id = normalize_ican(core_id)
+    sig_hex = (signature or "").strip().lower()
+    if sig_hex.startswith("0x"):
+        sig_hex = sig_hex[2:]
+    if not _SIG_RE.fullmatch(sig_hex):
+        return False, "signature_format"
+    if not _SESSION_RE.fullmatch(session_value or ""):
+        return False, "session_format"
+    blob = bytes.fromhex(sig_hex)
+    sig, pubkey = blob[:114], blob[114:]
+    if not _ICAN_RE.match(core_id) or address_from_pubkey(pubkey, core_id[:2]) != core_id:
+        return False, "key_not_coreid"
+    try:
+        Ed448PublicKey.from_public_bytes(pubkey).verify(
+            sig, hashlib.sha3_256(bytes.fromhex(session_value)).digest())
+    except (InvalidSignature, ValueError):
+        return False, "bad_signature"
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +317,7 @@ def short(addr):
 
 
 # ---------------------------------------------------------------------------
-# CorePass-Login (corepass:login), Stufe 1: Aufzeichnung
+# CorePass-Login (corepass:login)
 # ---------------------------------------------------------------------------
 
 def _quote(value):
@@ -346,8 +389,8 @@ _SKIP_HEADERS = {"cookie", "authorization"}
 
 def record_login_response(kind):
     """Antwort der CorePass-App vollständig aufzeichnen (Header ohne Cookies,
-    Rohdaten, erkannte Felder). Gibt zurück, ob sie zu einem offenen
-    Login-Vorgang passt; der wird dann als 'captured' markiert."""
+    Rohdaten, erkannte Felder). Gibt (passt_zu_offenem_vorgang, session,
+    coreid, signatur) zurück."""
     request.max_content_length = MAX_CALLBACK_BYTES      # Flask >= 3.1
     raw = request.get_data(cache=True)
     data = _parse_body(raw, request.content_type)
@@ -369,11 +412,61 @@ def record_login_response(kind):
                     int(bool(core) and core in allowed_admins()), signature))
         db.execute("DELETE FROM login_capture WHERE id NOT IN "
                    "(SELECT id FROM login_capture ORDER BY id DESC LIMIT ?)", (MAX_CAPTURES,))
-        if found:
-            db.execute("UPDATE login_challenge SET status = 'captured', core_id = ? WHERE id = ?", (core, sess_val))
-    if found:   # nur passende Antworten ins Änderungsprotokoll, sonst ließe es sich zuspammen
-        audit("login_captured", core)
-    return found
+    return found, sess_val, core, signature
+
+
+def handle_login_response(kind):
+    """Antwort aufzeichnen und den Login-Vorgang entscheiden. Gibt den neuen
+    Status zurück (captured | authenticated | invalid | denied) oder None,
+    wenn die Antwort zu keinem offenen Vorgang passt."""
+    found, sess_val, core, signature = record_login_response(kind)
+    if not found:
+        return None
+    if login_mode() == "capture":
+        status, action = "captured", "login_captured"
+    else:
+        ok, reason = verify_login_signature(sess_val, core, signature)
+        if not ok:
+            current_app.logger.warning("CorePass-Login abgelehnt (%s) für %s", reason, core)
+            status, action = "invalid", "login_failed"
+        elif core not in allowed_admins():
+            status, action = "denied", "login_denied"
+        else:
+            status, action = "authenticated", None    # protokolliert beim Einlösen
+    with _db() as db:
+        cur = db.execute("UPDATE login_challenge SET status = ?, core_id = ? WHERE id = ? AND status = 'pending'",
+                         (status, core, sess_val))
+    if cur.rowcount != 1:       # gleichzeitige zweite Antwort
+        return None
+    if action:  # nur passende Antworten ins Änderungsprotokoll, sonst ließe es sich zuspammen
+        audit(action, core)
+    return status
+
+
+def consume_authenticated_login():
+    """Ist der Login-Vorgang dieses Browsers bestätigt, wird er genau einmal
+    eingelöst und eine Admin-Sitzung angelegt. Gibt True zurück, wenn ja."""
+    cid = session.get("login_challenge")
+    if not cid or not login_grants_access():
+        return False
+    with _db() as db:
+        row = db.execute("SELECT core_id FROM login_challenge WHERE id = ? AND status = 'authenticated'",
+                         (cid,)).fetchone()
+        if not row:
+            return False
+        cur = db.execute("UPDATE login_challenge SET status = 'consumed' WHERE id = ? AND status = 'authenticated'",
+                         (cid,))
+        if cur.rowcount != 1:
+            return False
+    core, admins = row["core_id"], allowed_admins()
+    if core not in admins:
+        return False
+    session.clear()
+    session.permanent = True
+    session.update(core_id=core, name=admins[core], exp=int(time.time()) + SESSION_TTL,
+                   csrf=secrets.token_urlsafe(24))
+    audit("login", core)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +476,7 @@ def record_login_response(kind):
 def current_actor():
     """(actor, methode) oder (None, None). methode: 'corepass' | 'token'."""
     cid = session.get("core_id")
-    if cid and session.get("exp", 0) > time.time() and cid in allowed_admins():
+    if cid and login_grants_access() and session.get("exp", 0) > time.time() and cid in allowed_admins():
         return cid, "corepass"
     if legacy_token_allowed() and current_app.config["MS_CHECK_TOKEN"](request):
         return "token-admin", "token"
@@ -408,24 +501,35 @@ def flash(msg, ok=True):
 def corepass_callback():
     if not corepass_enabled():
         return jsonify(error="CorePass-Login ist nicht eingerichtet."), 404
-    if not record_login_response("callback"):
+    status = handle_login_response("callback")
+    if status is None:
         return jsonify(error="Unbekannter oder abgelaufener Login-Vorgang."), 404
-    return jsonify(status="ok"), 200     # Stufe 1: aufgezeichnet, kein Zugang
+    if status in ("captured", "authenticated"):
+        return jsonify(status="ok"), 200
+    return jsonify(error="Login abgelehnt."), 403
+
+
+_STATUS_TEXT = {
+    "captured": ("Antwort von CorePass aufgezeichnet. In der Testphase wird der Login nicht freigeschaltet.", True),
+    "authenticated": ("Login bestätigt.", True),
+    "invalid": ("Login abgelehnt: Signatur ungültig.", False),
+    "denied": ("Diese CoreID ist nicht für die Verwaltung freigegeben.", False),
+}
 
 
 @bp.route("/auth/corepass/app-link")
 def corepass_app_link():
     if not corepass_enabled():
         return "CorePass-Login ist nicht eingerichtet.", 404
-    if record_login_response("app-link"):
-        flash("Antwort von CorePass aufgezeichnet. In der Testphase wird der Login nicht freigeschaltet.")
-    else:
-        flash("Unbekannter oder abgelaufener Login-Vorgang.", False)
+    status = handle_login_response("app-link")
+    flash(*_STATUS_TEXT.get(status, ("Unbekannter oder abgelaufener Login-Vorgang.", False)))
     return redirect("/admin")
 
 
 @bp.route("/auth/corepass/status")
 def corepass_status():
+    if consume_authenticated_login():
+        return jsonify(status="authenticated")
     cid = session.get("login_challenge")
     if not corepass_enabled() or not cid:
         return jsonify(status="none")
@@ -446,6 +550,8 @@ def logout():
 @bp.route("/admin")
 def admin():
     actor, method = current_actor()
+    if not actor and consume_authenticated_login():
+        actor, method = current_actor()
     flash_msg = session.pop("flash", None)
     if not actor:
         if not corepass_enabled():
@@ -581,6 +687,12 @@ PAGE = """
                   if (d.status === 'captured') {
                     el.textContent = 'Antwort von CorePass ist angekommen und wurde aufgezeichnet. In der Testphase wird der Login nicht freigeschaltet.';
                     el.className = 'msg ok'; return;
+                  }
+                  if (d.status === 'invalid' || d.status === 'denied') {
+                    el.textContent = d.status === 'denied'
+                      ? 'Diese CoreID ist nicht für die Verwaltung freigegeben.'
+                      : 'Login abgelehnt: Signatur ungültig.';
+                    el.className = 'msg bad'; return;
                   }
                   if (d.status === 'expired' || Date.now() > end) {
                     el.innerHTML = 'Abgelaufen. <a href="/admin" style="color:#4a9eff">Neuen QR-Code laden</a>'; return;

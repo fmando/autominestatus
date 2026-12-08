@@ -74,12 +74,23 @@ Deeplink, docs.corepass.net → „CorePass Protocol“). Die CorePass-App schic
 `https://status.m8u.de/auth/corepass/callback`. Eine Registrierung bei
 CorePass ist dafür nicht nötig.
 
-**Stufe 1 (`COREPASS_LOGIN_MODE=capture`):** Was CorePass signiert und in
-welchem Format, sagt die Doku nicht. Deshalb werden die Antworten der App
-zuerst nur aufgezeichnet (Tabelle `login_capture` in `status.db`, die
-letzten 50) und gewähren nie Zugang. Die Verwaltung läuft so lange weiter
-über den Token-Zugang (`/admin?token=…`). Die Freischaltung mit
-Signaturprüfung folgt, sobald ein echter Login ausgewertet ist.
+Die App signiert `SHA3-256(bytes.fromhex(session))` mit Ed448 und hängt den
+öffentlichen Schlüssel an (`signature` = `0x` + 114 + 57 Byte). Der Server
+prüft die Signatur und dass der Schlüssel genau zur `coreID` gehört (letzte
+20 Byte von SHA3-256 des Schlüssels). Bestimmt an echten Logins mit CorePass
+1.72.82 (iOS) am 08.12.2026.
+
+`COREPASS_LOGIN_MODE`:
+- `off`: kein CorePass-Login, Verwaltung nur über den Token-Link.
+- `capture`: Antworten der App nur aufzeichnen, nie Zugang (zum Testen).
+- `verify`: Login für CoreIDs aus `admin.cfg`. Der Token-Link für die
+  Verwaltung ist dann aus; Notfall-Rückfall per SSH: `LEGACY_TOKEN_ADMIN=1`
+  in `corepass.env` und Dienst neu starten.
+
+Ein Login-QR-Code gilt 5 Minuten und nur in dem Browser, der ihn anzeigt.
+Die Signatur deckt nur die Session ab, nicht die Domain: CorePass-Login-QR-Codes
+nur auf `status.m8u.de` selbst scannen. Die letzten 50 Antworten der App liegen
+in der Tabelle `login_capture` (`status.db`).
 
 1. `corepass.env.example` nach `/opt/miner-status/corepass.env` kopieren,
    `chmod 600`, Besitzer `miner-status`.

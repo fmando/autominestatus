@@ -2,22 +2,33 @@
 """
 Wallet-Verwaltung für das Miner-Status-Dashboard mit CorePass-Login.
 
-- Login über CorePass Connector (OAuth 2.0 / OpenID Connect, Authorization
-  Code + PKCE). Die CoreID steht im JWT-Claim "sub" ("coreid:<adresse>").
+Login über das CorePass-Protokoll (docs.corepass.net, „CorePass Protocol“,
+Abschnitt „Login Request“). Die Seite zeigt einen QR-Code bzw. Deeplink
+
+    corepass:login/?sess=<challenge>&conn=<callback-url>&type=callback
+
+und die CorePass-App schickt danach {signature, session, coreID} per POST an
+/auth/corepass/callback. Eine Registrierung bei CorePass ist dafür nicht nötig.
+
+COREPASS_LOGIN_MODE
+  off      kein CorePass-Login (Standard)
+  capture  Stufe 1: Antworten der App werden aufgezeichnet (Tabelle
+           login_capture) und gewähren nie Zugang. Damit wird an einem echten
+           Login bestimmt, was CorePass signiert und in welchem Format.
+Die Freischaltung (Signaturprüfung gegen die CoreID) kommt als eigener Modus,
+sobald das Format feststeht. Bis dahin bleibt der Token-Zugang aktiv.
+
+Weiter:
 - Zugang nur für CoreIDs aus der Whitelist (admin.cfg oder COREPASS_ADMINS).
 - Wallet-Adresse setzen: dauerhaft (ersetzt die Standardadresse) oder
   temporär mit Ablaufzeit (danach gilt wieder die Standardadresse).
 - Die Miner holen die Adresse weiter über GET /wallet?token=... (unverändert).
 
-Konfiguration per Umgebungsvariablen (siehe SETUP.md):
-  COREPASS_CLIENT_ID, COREPASS_CLIENT_SECRET, COREPASS_REDIRECT_URI,
-  COREPASS_AUDIENCE, COREPASS_SCOPE, COREPASS_EXTRA_AUTH_PARAMS,
-  COREPASS_ADMINS, COREPASS_GATEWAY, LEGACY_TOKEN_ADMIN, WALLET_PREFIXES
+Variablen: COREPASS_LOGIN_MODE, COREPASS_PUBLIC_URL, COREPASS_ADMINS,
+LEGACY_TOKEN_ADMIN, WALLET_PREFIXES, DISPLAY_TZ (siehe SETUP.md).
 """
 
-import base64
 import contextlib
-import hashlib
 import hmac
 import json
 import os
@@ -25,9 +36,7 @@ import re
 import secrets
 import sqlite3
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
 
 from flask import (Blueprint, current_app, jsonify, redirect,
@@ -36,11 +45,15 @@ from flask import (Blueprint, current_app, jsonify, redirect,
 bp = Blueprint("walletadmin", __name__)
 
 SESSION_TTL = 8 * 3600          # Admin-Session: 8 Stunden
-LOGIN_TTL = 10 * 60             # Zeit für den Login-Vorgang bei CorePass
+CHALLENGE_TTL = 5 * 60          # Gültigkeit eines QR-Codes
+MAX_OPEN_CHALLENGES = 200       # Obergrenze offener Login-Vorgänge (Schutz vor Spam)
+MAX_CALLBACK_BYTES = 16 * 1024  # größte angenommene Antwort der App
+MAX_CAPTURES = 50               # aufbewahrte Aufzeichnungen
 MAX_OVERRIDE_HOURS = 24 * 90    # längste temporäre Adresse: 90 Tage
 DURATION_PRESETS = [(1, "1 Stunde"), (6, "6 Stunden"), (12, "12 Stunden"),
                     (24, "1 Tag"), (72, "3 Tage"), (168, "7 Tage"),
                     (720, "30 Tage")]
+LOGIN_MODES = ("off", "capture")
 
 
 # ---------------------------------------------------------------------------
@@ -51,19 +64,28 @@ def _env(name, default=""):
     return os.environ.get(name, default).strip()
 
 
-def gateway():
-    return _env("COREPASS_GATEWAY", "https://auth.corepass.net").rstrip("/")
+def login_mode():
+    mode = _env("COREPASS_LOGIN_MODE", "off").lower()
+    return mode if mode in LOGIN_MODES else "off"
 
 
-def corepass_configured():
-    return bool(_env("COREPASS_CLIENT_ID") and _env("COREPASS_REDIRECT_URI")
-                and _env("COREPASS_AUDIENCE"))
+def corepass_enabled():
+    return login_mode() != "off"
+
+
+def login_grants_access():
+    """Ob ein CorePass-Login Zugang gewährt. In Stufe 1 (capture) nie."""
+    return False
 
 
 def legacy_token_allowed():
-    """Token-Admin (alt) bleibt aktiv, solange CorePass nicht eingerichtet ist
-    oder LEGACY_TOKEN_ADMIN=1 gesetzt wird."""
-    return (not corepass_configured()) or _env("LEGACY_TOKEN_ADMIN") == "1"
+    """Token-Admin (alt) bleibt aktiv, solange der CorePass-Login keinen Zugang
+    gewährt, oder wenn LEGACY_TOKEN_ADMIN=1 gesetzt ist."""
+    return (not login_grants_access()) or _env("LEGACY_TOKEN_ADMIN") == "1"
+
+
+def public_url():
+    return _env("COREPASS_PUBLIC_URL", "https://status.m8u.de").rstrip("/")
 
 
 def allowed_admins():
@@ -144,6 +166,14 @@ def _create_tables(conn):
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
         actor TEXT, action TEXT NOT NULL, address TEXT,
         expires_at INTEGER, ip TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS login_challenge (
+        id TEXT PRIMARY KEY, created INTEGER NOT NULL,
+        status TEXT NOT NULL, core_id TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS login_capture (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL,
+        method TEXT, content_type TEXT, query TEXT, body TEXT, headers TEXT,
+        session_value TEXT, challenge_found INTEGER, core_id TEXT,
+        whitelisted INTEGER, signature TEXT)""")
 
 
 def audit(action, actor="", address=None, expires_at=None):
@@ -244,93 +274,106 @@ def short(addr):
 
 
 # ---------------------------------------------------------------------------
-# CorePass Connector: OAuth 2.0 / OIDC (Authorization Code + PKCE)
+# CorePass-Login (corepass:login), Stufe 1: Aufzeichnung
 # ---------------------------------------------------------------------------
 
-_disc = {"t": 0, "doc": None}
-_jwks_clients = {}
+def _quote(value):
+    return urllib.parse.quote(value, safe="")
 
 
-def _http_json(url, data=None, headers=None):
-    if not url.startswith("https://") and not url.startswith("http://localhost"):
-        raise ValueError("nur https erlaubt")
-    req = urllib.request.Request(url, data=data, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode())
-
-
-def discovery():
-    """OIDC-Discovery, 1 Stunde gecacht; Fallback auf die dokumentierten Pfade."""
-    if _disc["doc"] and time.time() - _disc["t"] < 3600:
-        return _disc["doc"]
-    gw = gateway()
-    try:
-        doc = _http_json(gw + "/.well-known/openid-configuration")
-    except Exception:
-        doc = {}
-    doc.setdefault("issuer", gw)
-    doc.setdefault("authorization_endpoint", gw + "/oauth2/auth")
-    doc.setdefault("token_endpoint", gw + "/oauth2/token")
-    doc.setdefault("jwks_uri", gw + "/.well-known/jwks.json")
-    _disc.update(t=time.time(), doc=doc)
-    return doc
-
-
-def _b64url(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def verify_id_token(id_token):
-    """Prüft Signatur (JWKS), Issuer, Audience und Ablauf. Gibt die Claims zurück."""
-    import jwt  # PyJWT[crypto]
-    doc = discovery()
-    client = _jwks_clients.setdefault(doc["jwks_uri"], jwt.PyJWKClient(doc["jwks_uri"], cache_keys=True))
-    key = client.get_signing_key_from_jwt(id_token).key
-    return jwt.decode(
-        id_token, key,
-        algorithms=["RS256", "RS384", "RS512", "PS256", "ES256", "ES384", "EdDSA"],
-        audience=_env("COREPASS_CLIENT_ID"), issuer=doc["issuer"],
-        options={"require": ["exp", "sub"]}, leeway=30)
-
-
-def coreid_from_sub(sub):
-    sub = (sub or "").strip().lower()
-    return sub[len("coreid:"):] if sub.startswith("coreid:") else sub
-
-
-def build_auth_redirect():
-    state = secrets.token_urlsafe(32)
-    verifier = secrets.token_urlsafe(64)
-    challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
-    session["oidc"] = {"state": state, "verifier": verifier, "ts": int(time.time())}
-    params = {
-        "client_id": _env("COREPASS_CLIENT_ID"),
-        "redirect_uri": _env("COREPASS_REDIRECT_URI"),
-        "response_type": "code",
-        "scope": _env("COREPASS_SCOPE", "openid offline offline_access"),
-        "state": state,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-        "audience": _env("COREPASS_AUDIENCE"),
+def login_uris(challenge_id):
+    """Deeplinks für einen Login-Vorgang. type=callback: die App schickt einen
+    POST an conn. type=app-link: die App öffnet conn mit den Werten als Query."""
+    base, sess = public_url(), _quote(challenge_id)
+    return {
+        "callback": f"corepass:login/?sess={sess}&conn={_quote(base + '/auth/corepass/callback')}&type=callback",
+        "app_link": f"corepass:login/?sess={sess}&conn={_quote(base + '/auth/corepass/app-link')}&type=app-link",
     }
-    query = urllib.parse.urlencode(params)
-    extra = _env("COREPASS_EXTRA_AUTH_PARAMS")   # z.B. "prompt=consent&access_type=offline"
-    if extra:
-        query += "&" + extra.lstrip("&")
-    return discovery()["authorization_endpoint"] + "?" + query
 
 
-def exchange_code(code, verifier):
-    body = {"grant_type": "authorization_code", "code": code,
-            "redirect_uri": _env("COREPASS_REDIRECT_URI"), "code_verifier": verifier}
-    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
-    secret = _env("COREPASS_CLIENT_SECRET")
-    if secret:
-        basic = base64.b64encode(f"{urllib.parse.quote(_env('COREPASS_CLIENT_ID'), safe='')}:{urllib.parse.quote(secret, safe='')}".encode()).decode()
-        headers["Authorization"] = "Basic " + basic
-    else:
-        body["client_id"] = _env("COREPASS_CLIENT_ID")
-    return _http_json(discovery()["token_endpoint"], urllib.parse.urlencode(body).encode(), headers)
+def qr_svg(data):
+    import qrcode
+    import qrcode.image.svg
+    img = qrcode.make(data, image_factory=qrcode.image.svg.SvgPathImage, border=2)
+    return img.to_string(encoding="unicode")
+
+
+def open_challenge():
+    """Login-Vorgang dieses Browsers holen oder anlegen. Er ist an die
+    Flask-Sitzung gebunden: Nur der Browser, der den QR-Code zeigt, bekommt
+    das Ergebnis. Gibt (id, angelegt) zurück, (None, None) bei Überlast."""
+    now = int(time.time())
+    cid = session.get("login_challenge")
+    with _db() as db:
+        db.execute("DELETE FROM login_challenge WHERE created < ?", (now - 2 * CHALLENGE_TTL,))
+        if cid:
+            row = db.execute("SELECT * FROM login_challenge WHERE id = ?", (cid,)).fetchone()
+            if row and row["status"] == "pending" and row["created"] > now - CHALLENGE_TTL + 60:
+                return cid, row["created"]
+        if db.execute("SELECT COUNT(*) FROM login_challenge").fetchone()[0] >= MAX_OPEN_CHALLENGES:
+            return None, None
+        cid = secrets.token_hex(16)
+        db.execute("INSERT INTO login_challenge (id, created, status) VALUES (?,?,'pending')", (cid, now))
+    session["login_challenge"] = cid
+    return cid, now
+
+
+def _parse_body(raw, content_type):
+    ct = (content_type or "").split(";")[0].strip().lower()
+    text = raw.decode("utf-8", "replace")
+    if "json" in ct or text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    if ct == "application/x-www-form-urlencoded" or ("=" in text and not text.lstrip().startswith("{")):
+        return {k: v[0] for k, v in urllib.parse.parse_qs(text, keep_blank_values=True).items()}
+    return {}
+
+
+def _pick(data, *names):
+    for name in names:
+        value = data.get(name)
+        if value not in (None, ""):
+            return value if isinstance(value, str) else json.dumps(value)
+    return ""
+
+
+_SKIP_HEADERS = {"cookie", "authorization"}
+
+
+def record_login_response(kind):
+    """Antwort der CorePass-App vollständig aufzeichnen (Header ohne Cookies,
+    Rohdaten, erkannte Felder). Gibt zurück, ob sie zu einem offenen
+    Login-Vorgang passt; der wird dann als 'captured' markiert."""
+    request.max_content_length = MAX_CALLBACK_BYTES      # Flask >= 3.1
+    raw = request.get_data(cache=True)
+    data = _parse_body(raw, request.content_type)
+    for key in request.args:
+        data.setdefault(key, request.args.get(key))
+    sess_val = _pick(data, "session", "sess", "sessionId")
+    core = normalize_ican(_pick(data, "coreID", "coreId", "coreid"))
+    signature = _pick(data, "signature")
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in _SKIP_HEADERS}
+    now = int(time.time())
+    with _db() as db:
+        row = db.execute("SELECT * FROM login_challenge WHERE id = ?", (sess_val,)).fetchone() if sess_val else None
+        found = bool(row) and row["status"] == "pending" and row["created"] > now - CHALLENGE_TTL
+        db.execute("""INSERT INTO login_capture (ts, kind, method, content_type, query, body, headers,
+                          session_value, challenge_found, core_id, whitelisted, signature)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (now, kind, request.method, request.content_type, request.query_string.decode("latin-1"),
+                    raw.decode("utf-8", "replace"), json.dumps(headers), sess_val, int(found), core,
+                    int(bool(core) and core in allowed_admins()), signature))
+        db.execute("DELETE FROM login_capture WHERE id NOT IN "
+                   "(SELECT id FROM login_capture ORDER BY id DESC LIMIT ?)", (MAX_CAPTURES,))
+        if found:
+            db.execute("UPDATE login_challenge SET status = 'captured', core_id = ? WHERE id = ?", (core, sess_val))
+    if found:   # nur passende Antworten ins Änderungsprotokoll, sonst ließe es sich zuspammen
+        audit("login_captured", core)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -361,45 +404,36 @@ def flash(msg, ok=True):
 # Routen
 # ---------------------------------------------------------------------------
 
-@bp.route("/login")
-def login():
-    if not corepass_configured():
-        return "CorePass-Login ist nicht eingerichtet.", 503
-    return redirect(build_auth_redirect())
+@bp.route("/auth/corepass/callback", methods=["POST"])
+def corepass_callback():
+    if not corepass_enabled():
+        return jsonify(error="CorePass-Login ist nicht eingerichtet."), 404
+    if not record_login_response("callback"):
+        return jsonify(error="Unbekannter oder abgelaufener Login-Vorgang."), 404
+    return jsonify(status="ok"), 200     # Stufe 1: aufgezeichnet, kein Zugang
 
 
-@bp.route("/auth/corepass/callback")
-def callback():
-    saved = session.pop("oidc", None)
-    code, state = request.args.get("code", ""), request.args.get("state", "")
-    if request.args.get("error"):
-        audit("login_error", "", request.args.get("error")[:80])
-        flash("Login abgebrochen oder abgelehnt.", False)
-        return redirect("/admin")
-    if (not saved or not code or not hmac.compare_digest(state, saved["state"])
-            or time.time() - saved["ts"] > LOGIN_TTL):
-        flash("Login-Vorgang ungültig oder abgelaufen. Bitte neu starten.", False)
-        return redirect("/admin")
-    try:
-        tokens = exchange_code(code, saved["verifier"])
-        claims = verify_id_token(tokens["id_token"])
-    except Exception as exc:  # Netzwerk, Signatur, Issuer, Audience, Ablauf …
-        current_app.logger.warning("CorePass-Login fehlgeschlagen: %s", exc)
-        audit("login_failed", "", type(exc).__name__)
-        flash("Login fehlgeschlagen (Token nicht verifizierbar).", False)
-        return redirect("/admin")
-    core_id = coreid_from_sub(claims["sub"])
-    admins = allowed_admins()
-    if core_id not in admins:
-        audit("login_denied", core_id)
-        flash("Diese CoreID ist nicht für die Verwaltung freigegeben.", False)
-        return redirect("/admin")
-    session.clear()
-    session.permanent = True
-    session.update(core_id=core_id, name=admins[core_id],
-                   exp=int(time.time()) + SESSION_TTL, csrf=secrets.token_urlsafe(24))
-    audit("login", core_id)
+@bp.route("/auth/corepass/app-link")
+def corepass_app_link():
+    if not corepass_enabled():
+        return "CorePass-Login ist nicht eingerichtet.", 404
+    if record_login_response("app-link"):
+        flash("Antwort von CorePass aufgezeichnet. In der Testphase wird der Login nicht freigeschaltet.")
+    else:
+        flash("Unbekannter oder abgelaufener Login-Vorgang.", False)
     return redirect("/admin")
+
+
+@bp.route("/auth/corepass/status")
+def corepass_status():
+    cid = session.get("login_challenge")
+    if not corepass_enabled() or not cid:
+        return jsonify(status="none")
+    with _db() as db:
+        row = db.execute("SELECT status, created FROM login_challenge WHERE id = ?", (cid,)).fetchone()
+    if not row or (row["status"] == "pending" and row["created"] <= time.time() - CHALLENGE_TTL):
+        return jsonify(status="expired")
+    return jsonify(status=row["status"])
 
 
 @bp.route("/logout", methods=["POST"])
@@ -414,10 +448,20 @@ def admin():
     actor, method = current_actor()
     flash_msg = session.pop("flash", None)
     if not actor:
-        if not corepass_configured() and not flash_msg:
-            return "Unauthorized", 401
-        return render_template_string(PAGE, css=current_app.config["MS_CSS"], mode="login",
-                                      flash=flash_msg, configured=corepass_configured())
+        if not corepass_enabled():
+            if not flash_msg:
+                return "Unauthorized", 401
+            return render_template_string(PAGE, css=current_app.config["MS_CSS"], mode="login",
+                                          flash=flash_msg, configured=False)
+        cid, created = open_challenge()
+        if not cid:
+            return render_template_string(PAGE, css=current_app.config["MS_CSS"], mode="login", flash=flash_msg,
+                                          configured=True, error="Zu viele offene Login-Vorgänge, bitte später erneut versuchen.")
+        uris = login_uris(cid)
+        return render_template_string(
+            PAGE, css=current_app.config["MS_CSS"], mode="login", flash=flash_msg, configured=True,
+            capture=login_mode() == "capture", qr=qr_svg(uris["callback"]), uri=uris["callback"],
+            app_link=uris["app_link"], ttl=max(0, created + CHALLENGE_TTL - int(time.time())))
     if method == "corepass" and not session.get("csrf"):
         session["csrf"] = secrets.token_urlsafe(24)
     ov = get_override()
@@ -499,7 +543,9 @@ PAGE = """
     .btn{background:#4a9eff;color:#fff;border:none;border-radius:6px;padding:.6rem 1.5rem;cursor:pointer;font-size:.9rem;font-weight:600;text-decoration:none;display:inline-block}
     .btn.sec{background:#2a2d3e}
     .msg{padding:.8rem 1.2rem;border-radius:8px;margin-bottom:1.5rem;max-width:640px}
-    .ok{background:#1a3a2a;color:#4caf82}.bad{background:#3a1a1a;color:#e57373}
+    .ok{background:#1a3a2a;color:#4caf82}.bad{background:#3a1a1a;color:#e57373}.warn{background:#3a321a;color:#e0b050}
+    .qr{background:#fff;border-radius:8px;padding:10px;width:260px;max-width:100%;margin:.5rem 0 1rem}
+    .qr svg{display:block;width:100%;height:auto}
     table.log{font-size:.8rem;color:#999;border-collapse:collapse;width:100%}
     table.log td{padding:.25rem .4rem;border-top:1px solid #2a2d3e}
     .row{margin-bottom:1rem}.opt label{margin-right:1rem;font-size:.9rem;color:#ccc}
@@ -512,9 +558,41 @@ PAGE = """
 
   {% if mode == 'login' %}
     <div class="card">
-      <p style="color:#ccc">Die Verwaltung ist nur mit CorePass zugänglich.</p>
-      {% if configured %}<a class="btn" href="/login">Mit CorePass anmelden</a>
-      {% else %}<p class="bad msg">CorePass-Login ist noch nicht eingerichtet.</p>{% endif %}
+      {% if not configured %}
+        <p class="bad msg">CorePass-Login ist noch nicht eingerichtet.</p>
+      {% elif error %}
+        <p class="bad msg">{{ error }}</p>
+      {% else %}
+        {% if capture %}<div class="msg warn">Testphase: Die Antwort deiner CorePass-App wird nur aufgezeichnet. Ein Login ist noch nicht möglich.</div>{% endif %}
+        <p style="color:#ccc">Mit der CorePass-App scannen:</p>
+        <div class="qr">{{ qr | safe }}</div>
+        <p><a class="btn" href="{{ uri }}">In CorePass öffnen</a></p>
+        <p style="font-size:.8rem;color:#888">Auf diesem Gerät: Button tippen, in CorePass bestätigen, dann hierher zurückwechseln.</p>
+        {% if capture %}<p style="font-size:.8rem"><a href="{{ app_link }}" style="color:#888">Variante App-Link (nur zum Testen)</a></p>{% endif %}
+        <p id="lstat" class="subtitle">Warte auf CorePass … (QR-Code gültig {{ ttl // 60 }} min)</p>
+        <script>
+          (function () {
+            var el = document.getElementById('lstat'), end = Date.now() + {{ ttl }} * 1000;
+            function tick() {
+              fetch('/auth/corepass/status', {credentials: 'same-origin', cache: 'no-store'})
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                  if (d.status === 'authenticated') { location.reload(); return; }
+                  if (d.status === 'captured') {
+                    el.textContent = 'Antwort von CorePass ist angekommen und wurde aufgezeichnet. In der Testphase wird der Login nicht freigeschaltet.';
+                    el.className = 'msg ok'; return;
+                  }
+                  if (d.status === 'expired' || Date.now() > end) {
+                    el.innerHTML = 'Abgelaufen. <a href="/admin" style="color:#4a9eff">Neuen QR-Code laden</a>'; return;
+                  }
+                  setTimeout(tick, 2000);
+                })
+                .catch(function () { setTimeout(tick, 4000); });
+            }
+            setTimeout(tick, 2000);
+          })();
+        </script>
+      {% endif %}
     </div>
   {% else %}
     <p class="subtitle">Angemeldet als {{ name }}. Die Miner holen die Adresse bei jedem Zyklus (alle 5–15 Minuten) neu ab; Änderungen und Abläufe wirken also mit dieser Verzögerung.</p>
@@ -538,7 +616,7 @@ PAGE = """
             onsubmit="return confirm('Diese Adresse an alle Miner ausliefern?\\n\\n' + this.wallet.value.trim())">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <div class="row"><div class="lbl">Neue Wallet-Adresse</div>
-          <input type="text" name="wallet" required autocomplete="off" spellcheck="false" placeholder="cb…"></div>
+          <input type="text" name="wallet" required autocomplete="off" spellcheck="false" placeholder="CB…"></div>
         <div class="row opt">
           <label><input type="radio" name="mode" value="temporary" checked onchange="document.getElementById('dur').style.display=''"> temporär</label>
           <label><input type="radio" name="mode" value="permanent" onchange="document.getElementById('dur').style.display='none'"> dauerhaft übernehmen</label>
@@ -591,7 +669,7 @@ def init_app(app, *, db_path, wallet_file, admin_file, secret_file, css, check_t
         MS_DB=db_path, MS_WALLET_FILE=wallet_file, MS_ADMIN_FILE=admin_file,
         MS_CSS=css, MS_CHECK_TOKEN=check_token,
         SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=_env("COREPASS_REDIRECT_URI").startswith("https://"),
+        SESSION_COOKIE_SECURE=public_url().startswith("https://"),
         PERMANENT_SESSION_LIFETIME=SESSION_TTL,
     )
     app.secret_key = _load_secret(secret_file)

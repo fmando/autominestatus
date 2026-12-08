@@ -1,8 +1,10 @@
 import importlib
+import json
 import os
 import sqlite3
 import sys
 import time
+from urllib.parse import quote
 
 import pytest
 
@@ -13,6 +15,7 @@ GOOD = "CB21CF37D49EEEB5D7BEDEC5A8EB0BD4D995E44F34A0"
 GOOD2 = "CB87C4AFBE96125137FB90BBC5E8457572F743064192"
 TESTNET = "ab148af5f9cdad10beddb05fbec4a3bef02577130e56"
 ADMIN = "cb793dc5fd" + "0" * 34  # nur als Whitelist-Eintrag, wird nicht als Wallet geprüft
+SIG = "ab" * 171                  # Platzhalter, Format wird erst an einem echten Login bestimmt
 
 
 @pytest.fixture
@@ -23,9 +26,7 @@ def make_app(tmp_path, monkeypatch):
                 monkeypatch.delenv(k)
         monkeypatch.setenv("MINER_STATUS_DIR", str(tmp_path))
         if corepass:
-            monkeypatch.setenv("COREPASS_CLIENT_ID", "client1")
-            monkeypatch.setenv("COREPASS_REDIRECT_URI", "https://status.m8u.de/auth/corepass/callback")
-            monkeypatch.setenv("COREPASS_AUDIENCE", "https://status.m8u.de")
+            monkeypatch.setenv("COREPASS_LOGIN_MODE", "capture")
             monkeypatch.setenv("COREPASS_ADMINS", admins)
         (tmp_path / "token.cfg").write_text("miner-token")
         (tmp_path / "wallet.cfg").write_text(GOOD)
@@ -43,13 +44,36 @@ def login_session(client, core_id=ADMIN):
         s.update(core_id=core_id, name="Test", exp=int(time.time()) + 600, csrf="CSRF")
 
 
+def start_login(client):
+    """Login-Seite laden wie ein Browser; gibt die Challenge-ID zurück."""
+    page = client.get("/admin")
+    assert page.status_code == 200 and b"<svg" in page.data
+    with client.session_transaction() as s:
+        cid = s["login_challenge"]
+    assert f"corepass:login/?sess={cid}&amp;conn=".encode() in page.data
+    return cid
+
+
+def captures(tmp):
+    with sqlite3.connect(tmp / "status.db") as db:
+        db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'login_capture'").fetchone():
+            return []                                                    # nie etwas aufgezeichnet
+        return [dict(r) for r in db.execute("SELECT * FROM login_capture ORDER BY id")]
+
+
+def log_count(tmp, action):
+    with sqlite3.connect(tmp / "status.db") as db:
+        return db.execute("SELECT COUNT(*) FROM wallet_log WHERE action = ?", (action,)).fetchone()[0]
+
+
 # --- Adressprüfung ---------------------------------------------------------
 
 def test_ican_validation(make_app):
     make_app()
     import corepass_admin as ca
     assert ca.is_valid_ican(GOOD) and ca.is_valid_ican(GOOD2)
-    assert ca.is_valid_ican(GOOD.upper())                     # Groß/Klein egal
+    assert ca.is_valid_ican(GOOD.lower())                     # Groß/Klein egal
     assert ca.is_valid_ican(" " + GOOD[:10] + " " + GOOD[10:] + "\n")
     assert not ca.is_valid_ican(GOOD[:-1] + "1")              # Prüfsumme falsch
     assert not ca.is_valid_ican(GOOD[:-1])                    # zu kurz
@@ -118,23 +142,130 @@ def test_legacy_api_still_works_without_corepass(make_app):
     assert r.status_code == 200 and (tmp / "wallet.cfg").read_text() == GOOD2
 
 
-# --- CorePass-Modus --------------------------------------------------------
+# --- CorePass aus (Standard) -----------------------------------------------
 
-def test_corepass_mode_blocks_token_admin_but_not_miner_read(make_app):
+def test_corepass_off_by_default(make_app):
+    app_mod, c, tmp = make_app()
+    assert c.get("/admin").status_code == 401
+    assert c.post("/auth/corepass/callback", json={"session": "x", "coreID": ADMIN}).status_code == 404
+    assert c.get("/auth/corepass/app-link?session=x&coreID=" + ADMIN).status_code == 404
+    assert c.get("/auth/corepass/status").get_json() == {"status": "none"}
+    assert captures(tmp) == []
+
+
+# --- Stufe 1: Aufzeichnung -------------------------------------------------
+
+def test_login_page_shows_qr_and_reuses_challenge(make_app):
     app_mod, c, tmp = make_app(corepass=True)
-    assert c.get("/wallet?token=miner-token").data.decode() == GOOD     # Miner unverändert
-    assert c.post("/wallet?token=miner-token", data={"wallet": GOOD2}).status_code == 401
-    assert c.post("/admin/wallet?token=miner-token", data={"wallet": GOOD2, "mode": "permanent"}).status_code == 401
-    page = c.get("/admin?token=miner-token")                            # kein Token-Admin mehr
-    assert b"Mit CorePass anmelden" in page.data
-    assert (tmp / "wallet.cfg").read_text() == GOOD
+    cid = start_login(c)
+    page = c.get("/admin").data
+    assert cid.encode() in page                                          # neu laden: gleicher Vorgang
+    assert quote("https://status.m8u.de/auth/corepass/callback", safe="").encode() in page
+    assert b"type=callback" in page and b"type=app-link" in page
+    assert b"Testphase" in page
+    assert c.get("/auth/corepass/status").get_json() == {"status": "pending"}
 
 
-def test_legacy_flag_reenables_token_admin(make_app, monkeypatch):
+def test_callback_is_recorded_but_never_logs_in(make_app):
     app_mod, c, tmp = make_app(corepass=True)
-    monkeypatch.setenv("LEGACY_TOKEN_ADMIN", "1")
+    cid = start_login(c)
+    phone = app_mod.app.test_client()                                    # die CorePass-App
+    r = phone.post("/auth/corepass/callback", json={"signature": SIG, "session": cid, "coreID": ADMIN.upper()},
+                   headers={"X-Test": "1", "Cookie": "geheim=1"})
+    assert r.status_code == 200
+    assert c.get("/auth/corepass/status").get_json() == {"status": "captured"}
+    assert b"Angemeldet als" not in c.get("/admin").data                 # kein Zugang
+    assert c.post("/admin/wallet", data={"wallet": GOOD2, "mode": "permanent"}).status_code == 401
+    (cap,) = captures(tmp)
+    assert cap["kind"] == "callback" and cap["challenge_found"] == 1 and cap["whitelisted"] == 1
+    assert cap["core_id"] == ADMIN and cap["signature"] == SIG and cap["session_value"] == cid
+    assert json.loads(cap["body"])["signature"] == SIG                   # Rohdaten vollständig
+    headers = json.loads(cap["headers"])
+    assert headers.get("X-Test") == "1" and "Cookie" not in headers      # Cookies nicht gespeichert
+    assert log_count(tmp, "login_captured") == 1
+    # zweite Antwort auf denselben Vorgang wird aufgezeichnet, passt aber nicht mehr
+    assert phone.post("/auth/corepass/callback", json={"session": cid, "coreID": ADMIN}).status_code == 404
+    assert len(captures(tmp)) == 2 and log_count(tmp, "login_captured") == 1
+
+
+def test_form_encoded_and_unknown_session(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    cid = start_login(c)
+    phone = app_mod.app.test_client()
+    assert phone.post("/auth/corepass/callback", data={"session": "unbekannt", "coreID": GOOD}).status_code == 404
+    assert phone.post("/auth/corepass/callback", data={"session": cid, "coreID": GOOD, "signature": "x"}).status_code == 200
+    first, second = captures(tmp)
+    assert first["challenge_found"] == 0 and second["challenge_found"] == 1
+    assert second["whitelisted"] == 0 and second["core_id"] == GOOD.lower()
+    assert "application/x-www-form-urlencoded" in second["content_type"]
+    assert log_count(tmp, "login_captured") == 1                        # Unpassendes nicht ins Protokoll
+
+
+def test_result_only_visible_to_the_browser_that_started(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    cid = start_login(c)
+    other = app_mod.app.test_client()
+    assert other.get("/auth/corepass/status").get_json() == {"status": "none"}
+    app_mod.app.test_client().post("/auth/corepass/callback", json={"session": cid, "coreID": ADMIN})
+    assert other.get("/auth/corepass/status").get_json() == {"status": "none"}
+    assert c.get("/auth/corepass/status").get_json() == {"status": "captured"}
+
+
+def test_app_link_is_recorded(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    cid = start_login(c)
+    browser = app_mod.app.test_client()
+    r = browser.get(f"/auth/corepass/app-link?signature={SIG}&session={cid}&coreID={ADMIN}")
+    assert r.status_code == 302 and r.location.endswith("/admin")
+    (cap,) = captures(tmp)
+    assert cap["kind"] == "app-link" and cap["method"] == "GET" and cap["challenge_found"] == 1
+    assert cap["signature"] == SIG and f"session={cid}" in cap["query"]
+    assert c.get("/auth/corepass/status").get_json() == {"status": "captured"}
+
+
+def test_expired_challenge_is_not_matched(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    cid = start_login(c)
+    with sqlite3.connect(tmp / "status.db") as db:
+        db.execute("UPDATE login_challenge SET created = ?", (int(time.time()) - 6 * 60,))
+    assert c.get("/auth/corepass/status").get_json() == {"status": "expired"}
+    assert app_mod.app.test_client().post("/auth/corepass/callback",
+                                          json={"session": cid, "coreID": ADMIN}).status_code == 404
+    assert start_login(c) != cid                                         # neuer QR-Code
+
+
+def test_capture_limits(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    import corepass_admin as ca
+    phone = app_mod.app.test_client()
+    big = {"session": "x", "coreID": ADMIN, "pad": "a" * (ca.MAX_CALLBACK_BYTES + 10)}
+    assert phone.post("/auth/corepass/callback", json=big).status_code == 413
+    for i in range(ca.MAX_CAPTURES + 5):
+        phone.post("/auth/corepass/callback", json={"session": f"spam{i}", "coreID": ADMIN})
+    caps = captures(tmp)
+    assert len(caps) == ca.MAX_CAPTURES and caps[-1]["session_value"] == f"spam{ca.MAX_CAPTURES + 4}"
+    assert log_count(tmp, "login_captured") == 0
+
+
+def test_open_challenges_are_capped(make_app, monkeypatch):
+    app_mod, c, tmp = make_app(corepass=True)
+    import corepass_admin as ca
+    monkeypatch.setattr(ca, "MAX_OPEN_CHALLENGES", 3)
+    for _ in range(3):
+        start_login(app_mod.app.test_client())
+    page = app_mod.app.test_client().get("/admin")
+    assert b"Zu viele offene Login-Vorg" in page.data and b"<svg" not in page.data
+
+
+def test_token_admin_stays_active_in_capture_mode(make_app):
+    app_mod, c, tmp = make_app(corepass=True)
+    assert c.get("/wallet?token=miner-token").data.decode() == GOOD                 # Miner unverändert
+    assert b"Token-Zugang" in c.get("/admin?token=miner-token").data
     assert c.post("/wallet?token=miner-token", data={"wallet": GOOD2}).status_code == 200
+    assert (tmp / "wallet.cfg").read_text() == GOOD2
 
+
+# --- Sitzung (für die spätere Freischaltung) --------------------------------
 
 def test_session_admin_needs_csrf_and_whitelist(make_app):
     app_mod, c, tmp = make_app(corepass=True)
@@ -157,99 +288,3 @@ def test_expired_session_is_rejected(make_app):
     with c.session_transaction() as s:
         s.update(core_id=ADMIN, exp=int(time.time()) - 1, csrf="CSRF")
     assert c.post("/admin/wallet", data={"wallet": GOOD2, "mode": "permanent", "csrf": "CSRF"}).status_code == 401
-
-
-def test_callback_success_denied_and_state_checks(make_app, monkeypatch):
-    app_mod, _, tmp = make_app(corepass=True)
-    import corepass_admin as ca
-    from urllib.parse import parse_qs, urlparse
-    monkeypatch.setattr(ca, "discovery", lambda: {
-        "issuer": "https://auth.corepass.net", "authorization_endpoint": "https://auth.corepass.net/oauth2/auth",
-        "token_endpoint": "x", "jwks_uri": "y"})
-    monkeypatch.setattr(ca, "exchange_code", lambda code, verifier: {"id_token": "jwt"})
-
-    def start(client):
-        r = client.get("/login")
-        assert r.status_code == 302 and "code_challenge_method=S256" in r.location
-        assert "audience=" in r.location and "client_id=client1" in r.location
-        return parse_qs(urlparse(r.location).query)["state"][0]
-
-    def is_admin(client):
-        return b"Angemeldet als" in client.get("/admin").data
-
-    def can_write(client):
-        return client.post("/admin/wallet", data={"wallet": GOOD2, "mode": "permanent", "csrf": ""}).status_code != 401
-
-    # Erfolg (Groß-/Kleinschreibung der CoreID egal)
-    ok = app_mod.app.test_client()
-    monkeypatch.setattr(ca, "verify_id_token", lambda t: {"sub": "coreid:" + ADMIN.upper()})
-    assert ok.get(f"/auth/corepass/callback?code=abc&state={start(ok)}").status_code == 302
-    assert is_admin(ok)
-
-    # falscher state
-    bad_state = app_mod.app.test_client()
-    start(bad_state)
-    bad_state.get("/auth/corepass/callback?code=abc&state=falsch")
-    assert not is_admin(bad_state) and not can_write(bad_state)
-
-    # Callback ohne vorher gestarteten Login
-    no_start = app_mod.app.test_client()
-    no_start.get("/auth/corepass/callback?code=abc&state=egal")
-    assert not is_admin(no_start)
-
-    # CoreID nicht auf der Whitelist
-    denied = app_mod.app.test_client()
-    monkeypatch.setattr(ca, "verify_id_token", lambda t: {"sub": "coreid:cb00" + "2" * 40})
-    denied.get(f"/auth/corepass/callback?code=abc&state={start(denied)}")
-    assert not is_admin(denied) and not can_write(denied)
-    with sqlite3.connect(tmp / "status.db") as db:
-        assert db.execute("SELECT COUNT(*) FROM wallet_log WHERE action='login_denied'").fetchone()[0] == 1
-
-    # Token-Prüfung schlägt fehl → kein Login
-    def boom(t): raise ValueError("Signatur ungültig")
-    monkeypatch.setattr(ca, "verify_id_token", boom)
-    failed = app_mod.app.test_client()
-    failed.get(f"/auth/corepass/callback?code=abc&state={start(failed)}")
-    assert not is_admin(failed) and not can_write(failed)
-
-    # state ist nur einmal verwendbar (Wiederholung des Callbacks)
-    monkeypatch.setattr(ca, "verify_id_token", lambda t: {"sub": "coreid:" + ADMIN})
-    replay = app_mod.app.test_client()
-    st = start(replay)
-    replay.get(f"/auth/corepass/callback?code=abc&state={st}")
-    assert is_admin(replay)
-    with replay.session_transaction() as s:
-        s.pop("core_id"); s.pop("exp")
-    replay.get(f"/auth/corepass/callback?code=abc&state={st}")
-    assert not is_admin(replay)
-
-
-# --- JWT-Prüfung -----------------------------------------------------------
-
-def test_verify_id_token_checks_signature_issuer_audience(make_app, monkeypatch):
-    make_app(corepass=True)
-    import jwt
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    import corepass_admin as ca
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    monkeypatch.setattr(ca, "discovery", lambda: {"issuer": "https://auth.corepass.net", "jwks_uri": "https://j"})
-
-    class FakeClient:
-        def __init__(self, *a, **k): pass
-        def get_signing_key_from_jwt(self, t):
-            class K: pass
-            k = K(); k.key = key.public_key(); return k
-    monkeypatch.setattr(jwt, "PyJWKClient", FakeClient)
-    ca._jwks_clients.clear()
-    now = int(time.time())
-    base = {"iss": "https://auth.corepass.net", "aud": "client1", "sub": "coreid:" + ADMIN, "exp": now + 60}
-    good = jwt.encode(base, key, algorithm="RS256")
-    assert ca.verify_id_token(good)["sub"] == "coreid:" + ADMIN
-    for bad in (jwt.encode(base, other, algorithm="RS256"),                       # falsche Signatur
-                jwt.encode({**base, "iss": "https://evil"}, key, algorithm="RS256"),
-                jwt.encode({**base, "aud": "client2"}, key, algorithm="RS256"),
-                jwt.encode({**base, "exp": now - 3600}, key, algorithm="RS256"),
-                jwt.encode(base, "secret" * 8, algorithm="HS256")):                # Algorithmus-Verwechslung
-        with pytest.raises(Exception):
-            ca.verify_id_token(bad)

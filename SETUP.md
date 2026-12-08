@@ -64,24 +64,31 @@ status.m8u.de auf die Hetzner-IP zeigen.
 ## 4b. Wallet-Verwaltung mit CorePass-Login (ab v2.3.0)
 
 Die Miner holen die Adresse unverändert per `GET /wallet?token=…` (Miner-Token).
-Ändern lässt sich die Adresse jetzt unter `https://status.m8u.de/admin` nach
-CorePass-Login: dauerhaft oder temporär mit Ablaufzeit (danach gilt wieder die
-Standardadresse aus `wallet.cfg`). Jede Änderung wird protokolliert.
+Unter `https://status.m8u.de/admin` lässt sich die Adresse dauerhaft oder
+temporär mit Ablaufzeit setzen (danach gilt wieder die Standardadresse aus
+`wallet.cfg`). Jede Änderung wird protokolliert.
 
-1. Im CorePass Developer Dashboard (docs.corepass.net, Connector) die Domain
-   `status.m8u.de` anlegen und einen OAuth-Client erstellen:
-   `redirectUris` = `https://status.m8u.de/auth/corepass/callback`,
-   `audiences` = `https://status.m8u.de`. Client-ID und Secret notieren
-   (das Secret wird nur einmal angezeigt).
-2. `corepass.env.example` nach `/opt/miner-status/corepass.env` kopieren,
-   ausfüllen, `chmod 600`, Besitzer `miner-status`.
-3. Erlaubte CoreIDs in `/opt/miner-status/admin.cfg` eintragen (siehe `admin.cfg.example`).
-4. `venv/bin/pip install -r requirements.txt`, Service-Datei neu kopieren,
+Der Login läuft über das CorePass-Protokoll `corepass:login` (QR-Code bzw.
+Deeplink, docs.corepass.net → „CorePass Protocol“). Die CorePass-App schickt
+`signature`, `session` und `coreID` per POST an
+`https://status.m8u.de/auth/corepass/callback`. Eine Registrierung bei
+CorePass ist dafür nicht nötig.
+
+**Stufe 1 (`COREPASS_LOGIN_MODE=capture`):** Was CorePass signiert und in
+welchem Format, sagt die Doku nicht. Deshalb werden die Antworten der App
+zuerst nur aufgezeichnet (Tabelle `login_capture` in `status.db`, die
+letzten 50) und gewähren nie Zugang. Die Verwaltung läuft so lange weiter
+über den Token-Zugang (`/admin?token=…`). Die Freischaltung mit
+Signaturprüfung folgt, sobald ein echter Login ausgewertet ist.
+
+1. `corepass.env.example` nach `/opt/miner-status/corepass.env` kopieren,
+   `chmod 600`, Besitzer `miner-status`.
+2. Erlaubte CoreIDs in `/opt/miner-status/admin.cfg` eintragen (siehe `admin.cfg.example`).
+3. `venv/bin/pip install -r requirements.txt`, Service-Datei neu kopieren,
    `systemctl daemon-reload && systemctl restart miner-status`.
 
-Solange `COREPASS_CLIENT_ID` nicht gesetzt ist, bleibt der alte Token-Zugang
-(`/admin?token=…`) aktiv. Sobald CorePass eingerichtet ist, wird er abgeschaltet
-(Notfall-Rückfall: `LEGACY_TOKEN_ADMIN=1`). Der Miner-Abruf bleibt immer erhalten.
+Aufzeichnungen ansehen:
+`sqlite3 -line /opt/miner-status/status.db 'SELECT * FROM login_capture ORDER BY id DESC LIMIT 3'`
 
 Tests: `venv/bin/pip install pytest && venv/bin/pytest tests`
 

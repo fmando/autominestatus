@@ -411,3 +411,46 @@ def test_capture_mode_never_grants_access_even_with_valid_signature(make_app):
                                    json={"signature": sign(cid), "session": cid, "coreID": core_id})
     assert c.get("/auth/corepass/status").get_json() == {"status": "captured"}
     assert b"Angemeldet als" not in c.get("/admin").data
+
+
+# --- v2.4.0: Name zur Adresse, Verlauf mit voller Adresse und Dauer ----------
+
+def test_label_and_history(make_app):
+    app_mod, c, tmp = make_app()
+    c.post("/admin/wallet?token=miner-token",
+           data={"wallet": GOOD2, "mode": "temporary", "hours": "24", "label": "  Test\nWallet\x07 Dezember  "})
+    c.post("/admin/wallet?token=miner-token", data={"wallet": GOOD, "mode": "permanent", "label": "x" * 80})
+    page = c.get("/admin?token=miner-token").data.decode()
+    assert GOOD2 in page and GOOD in page                          # volle Adresse im Verlauf
+    assert "Test Wallet Dezember" in page                          # Steuerzeichen/Umbrüche entfernt
+    assert "x" * 60 in page and "x" * 61 not in page               # auf 60 Zeichen gekürzt
+    assert "1 Tag" in page and "dauerhaft" in page                 # eingestellte Dauer
+    with sqlite3.connect(tmp / "status.db") as db:
+        assert db.execute("SELECT label FROM wallet_log WHERE action='set_temporary'").fetchone()[0] == "Test Wallet Dezember"
+
+
+def test_label_shown_for_current_override_and_kept_on_expiry(make_app):
+    app_mod, c, tmp = make_app()
+    c.post("/admin/wallet?token=miner-token", data={"wallet": GOOD2, "mode": "temporary", "hours": "6", "label": "Pool-Test"})
+    page = c.get("/admin?token=miner-token").data.decode()
+    assert page.count("Pool-Test") >= 2 and "6 Stunden" in page   # aktuelle Karte + Verlauf
+    with sqlite3.connect(tmp / "status.db") as db:
+        db.execute("UPDATE wallet_override SET expires_at = ?", (int(time.time()) - 1,))
+    c.get("/wallet?token=miner-token")
+    with sqlite3.connect(tmp / "status.db") as db:
+        assert db.execute("SELECT label FROM wallet_log WHERE action='override_expired'").fetchone()[0] == "Pool-Test"
+
+
+def test_existing_database_without_label_column_is_migrated(make_app, tmp_path):
+    with sqlite3.connect(tmp_path / "status.db") as db:                 # Schema von v2.3.0
+        db.execute("""CREATE TABLE wallet_override (id INTEGER PRIMARY KEY CHECK (id = 1),
+                      address TEXT NOT NULL, expires_at INTEGER NOT NULL, set_by TEXT, set_at INTEGER)""")
+        db.execute("""CREATE TABLE wallet_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                      actor TEXT, action TEXT NOT NULL, address TEXT, expires_at INTEGER, ip TEXT)""")
+        db.execute("INSERT INTO wallet_log (ts, actor, action, address, expires_at) VALUES (?,?,?,?,?)",
+                   (1796770000, "cb00", "set_temporary", GOOD2, 1796770000 + 3600))
+    app_mod, c, tmp = make_app()
+    page = c.get("/admin?token=miner-token").data.decode()
+    assert GOOD2 in page and "1 Stunde" in page                       # alter Eintrag lesbar
+    c.post("/admin/wallet?token=miner-token", data={"wallet": GOOD2, "mode": "temporary", "hours": "1", "label": "neu"})
+    assert "neu" in c.get("/admin?token=miner-token").data.decode()

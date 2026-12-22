@@ -13,7 +13,7 @@ from flask import Flask, request, jsonify, render_template_string
 import corepass_admin
 
 app = Flask(__name__)
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 BASE_DIR    = os.environ.get("MINER_STATUS_DIR", "/opt/miner-status")
 DB          = os.path.join(BASE_DIR, "status.db")
 TOKEN_FILE  = os.path.join(BASE_DIR, "token.cfg")     # Miner-Token (GET /wallet)

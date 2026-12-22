@@ -217,12 +217,23 @@ def _create_tables(conn):
         method TEXT, content_type TEXT, query TEXT, body TEXT, headers TEXT,
         session_value TEXT, challenge_found INTEGER, core_id TEXT,
         whitelisted INTEGER, signature TEXT)""")
+    for table in ("wallet_override", "wallet_log"):      # ab v2.4.0: Name zur Adresse
+        if "label" not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN label TEXT")
 
 
-def audit(action, actor="", address=None, expires_at=None):
+MAX_LABEL = 60
+
+
+def clean_label(value):
+    """Name zur Adresse: einzeilig, ohne Steuerzeichen, höchstens 60 Zeichen."""
+    return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", value or "")).strip()[:MAX_LABEL]
+
+
+def audit(action, actor="", address=None, expires_at=None, label=None):
     with _db() as db:
-        db.execute("INSERT INTO wallet_log (ts, actor, action, address, expires_at, ip) VALUES (?,?,?,?,?,?)",
-                   (int(time.time()), actor, action, address, expires_at, request.remote_addr))
+        db.execute("INSERT INTO wallet_log (ts, actor, action, address, expires_at, ip, label) VALUES (?,?,?,?,?,?,?)",
+                   (int(time.time()), actor, action, address, expires_at, request.remote_addr, label or None))
 
 
 def load_default_wallet():
@@ -249,8 +260,8 @@ def get_override():
         row = db.execute("SELECT * FROM wallet_override WHERE id = 1").fetchone()
         if row and row["expires_at"] <= now:
             db.execute("DELETE FROM wallet_override WHERE id = 1")
-            db.execute("INSERT INTO wallet_log (ts, actor, action, address, expires_at, ip) VALUES (?,?,?,?,?,NULL)",
-                       (now, "system", "override_expired", row["address"], row["expires_at"]))
+            db.execute("INSERT INTO wallet_log (ts, actor, action, address, expires_at, ip, label) VALUES (?,?,?,?,?,NULL,?)",
+                       (now, "system", "override_expired", row["address"], row["expires_at"], row["label"]))
             return None
         return dict(row) if row else None
 
@@ -261,37 +272,39 @@ def effective_wallet():
     return ov["address"] if ov else load_default_wallet()
 
 
-def set_wallet(address, actor, hours=None):
+def set_wallet(address, actor, hours=None, label=""):
     """hours=None → dauerhaft (ersetzt Standardadresse), sonst temporär.
-    Gibt (ok, meldung) zurück."""
+    label: optionaler Name zur Adresse. Gibt (ok, meldung) zurück."""
     if not is_valid_ican(address):
         return False, "Ungültige Adresse (Format oder Prüfsumme stimmt nicht)."
     address = canonical_ican(address)
+    label = clean_label(label)
     now = int(time.time())
     if hours is None:
         save_default_wallet(address)
         with _db() as db:
             db.execute("DELETE FROM wallet_override WHERE id = 1")
-        audit("set_permanent", actor, address)
+        audit("set_permanent", actor, address, label=label)
         return True, "Adresse dauerhaft übernommen."
     if not (1 <= hours <= MAX_OVERRIDE_HOURS):
         return False, f"Dauer muss zwischen 1 und {MAX_OVERRIDE_HOURS} Stunden liegen."
     expires = now + int(hours * 3600)
     with _db() as db:
-        db.execute("""INSERT INTO wallet_override (id, address, expires_at, set_by, set_at)
-                      VALUES (1,?,?,?,?)
+        db.execute("""INSERT INTO wallet_override (id, address, expires_at, set_by, set_at, label)
+                      VALUES (1,?,?,?,?,?)
                       ON CONFLICT(id) DO UPDATE SET address=excluded.address,
-                      expires_at=excluded.expires_at, set_by=excluded.set_by, set_at=excluded.set_at""",
-                   (address, expires, actor, now))
-    audit("set_temporary", actor, address, expires)
+                      expires_at=excluded.expires_at, set_by=excluded.set_by, set_at=excluded.set_at,
+                      label=excluded.label""",
+                   (address, expires, actor, now, label or None))
+    audit("set_temporary", actor, address, expires, label=label)
     return True, f"Temporäre Adresse gesetzt, gültig bis {fmt_ts(expires)}."
 
 
 def clear_override(actor):
     with _db() as db:
-        row = db.execute("SELECT address FROM wallet_override WHERE id = 1").fetchone()
+        row = db.execute("SELECT address, label FROM wallet_override WHERE id = 1").fetchone()
         db.execute("DELETE FROM wallet_override WHERE id = 1")
-    audit("override_cleared", actor, row["address"] if row else None)
+    audit("override_cleared", actor, row["address"] if row else None, label=row["label"] if row else None)
 
 
 def recent_log(limit=15):
@@ -310,6 +323,18 @@ def fmt_ts(ts):
     if _DISPLAY_TZ is None:
         return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
     return datetime.fromtimestamp(ts, _DISPLAY_TZ).strftime("%d.%m.%Y %H:%M %Z")
+
+
+def fmt_duration(entry):
+    """Eingestellte Dauer eines Protokolleintrags: bei 'set_temporary' die Zeit
+    zwischen Setzen und Ablauf, bei 'set_permanent' „dauerhaft“."""
+    if entry.get("action") == "set_permanent":
+        return "dauerhaft"
+    if entry.get("action") != "set_temporary" or not entry.get("expires_at"):
+        return ""
+    hours = round((entry["expires_at"] - entry["ts"]) / 3600, 2)
+    preset = dict(DURATION_PRESETS).get(int(hours)) if hours == int(hours) else None
+    return preset or f"{hours:g} Stunden"
 
 
 def short(addr):
@@ -577,7 +602,8 @@ def admin():
         csrf=session.get("csrf", ""), token=request.args.get("token", "") if method == "token" else "",
         default=load_default_wallet(), override=ov, effective=ov["address"] if ov else load_default_wallet(),
         remaining=_remaining(ov), expires=fmt_ts(ov["expires_at"]) if ov else "",
-        presets=DURATION_PRESETS, log=recent_log(), fmt_ts=fmt_ts, short=short)
+        presets=DURATION_PRESETS, log=recent_log(), fmt_ts=fmt_ts, short=short, fmt_duration=fmt_duration,
+        max_label=MAX_LABEL)
 
 
 def _remaining(ov):
@@ -618,7 +644,7 @@ def admin_set_wallet():
         except ValueError:
             flash("Bitte eine gültige Dauer wählen.", False)
             return _back(method)
-    ok, msg = set_wallet(wallet, actor, hours)
+    ok, msg = set_wallet(wallet, actor, hours, request.form.get("label", ""))
     flash(msg, ok)
     return _back(method)
 
@@ -646,6 +672,12 @@ PAGE = """
     .addr{font-family:monospace;font-size:.9rem;color:#4a9eff;word-break:break-all}
     input[type=text],select,input[type=number]{width:100%;background:#0f1117;border:1px solid #2a2d3e;border-radius:6px;padding:.6rem .8rem;color:#e0e0e0;font-size:.9rem}
     input[type=text]{font-family:monospace}
+    input[type=text].plain{font-family:inherit}
+    .card.wide{max-width:980px}
+    .lname{font-size:.8rem;color:#e0b050;margin-top:.2rem}
+    table.log th{text-align:left;font-weight:600;color:#666;padding:.25rem .4rem}
+    table.log .full{font-family:monospace;color:#4a9eff;word-break:break-all}
+    table.log .nw{white-space:nowrap}
     .btn{background:#4a9eff;color:#fff;border:none;border-radius:6px;padding:.6rem 1.5rem;cursor:pointer;font-size:.9rem;font-weight:600;text-decoration:none;display:inline-block}
     .btn.sec{background:#2a2d3e}
     .msg{padding:.8rem 1.2rem;border-radius:8px;margin-bottom:1.5rem;max-width:640px}
@@ -712,6 +744,7 @@ PAGE = """
     <div class="card">
       <div class="lbl">Aktuell an die Miner ausgeliefert</div>
       <div class="addr">{{ effective or '(nicht gesetzt)' }}</div>
+      {% if override and override.label %}<div class="lname">{{ override.label }}</div>{% endif %}
       {% if override %}
         <p style="color:#e0b050;font-size:.85rem;margin:.8rem 0 0">Temporär bis {{ expires }} (noch {{ remaining }}). Danach gilt wieder die Standardadresse.</p>
         <div class="lbl" style="margin-top:1rem">Standardadresse</div>
@@ -729,6 +762,8 @@ PAGE = """
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <div class="row"><div class="lbl">Neue Wallet-Adresse</div>
           <input type="text" name="wallet" required autocomplete="off" spellcheck="false" placeholder="CB…"></div>
+        <div class="row"><div class="lbl">Name (optional)</div>
+          <input type="text" name="label" maxlength="{{ max_label }}" autocomplete="off" class="plain" placeholder="z. B. Test-Wallet Dezember"></div>
         <div class="row opt">
           <label><input type="radio" name="mode" value="temporary" checked onchange="document.getElementById('dur').style.display=''"> temporär</label>
           <label><input type="radio" name="mode" value="permanent" onchange="document.getElementById('dur').style.display='none'"> dauerhaft übernehmen</label>
@@ -740,10 +775,14 @@ PAGE = """
     </div>
 
     {% if log %}
-    <div class="card"><div class="lbl">Letzte Änderungen</div>
-      <table class="log">{% for e in log %}
-        <tr><td>{{ fmt_ts(e.ts) }}</td><td>{{ e.action }}</td><td>{{ short(e.address) }}</td><td>{{ short(e.actor) if e.actor else '' }}</td></tr>
-      {% endfor %}</table></div>
+    <div class="card wide"><div class="lbl">Letzte Änderungen</div>
+      <table class="log">
+        <tr><th>Zeit</th><th>Aktion</th><th>Adresse / Name</th><th>Dauer</th><th>von</th></tr>
+        {% for e in log %}
+        <tr><td class="nw">{{ fmt_ts(e.ts) }}</td><td>{{ e.action }}</td>
+          <td><span class="full">{{ e.address or '–' }}</span>{% if e.label %}<div class="lname">{{ e.label }}</div>{% endif %}</td>
+          <td class="nw">{{ fmt_duration(e) }}</td><td class="nw">{{ short(e.actor) if e.actor else '' }}</td></tr>
+        {% endfor %}</table></div>
     {% endif %}
 
     {% if method == 'corepass' %}
